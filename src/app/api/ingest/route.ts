@@ -1,18 +1,43 @@
 import { type NextRequest, NextResponse } from 'next/server'
-import { runIngestionPipeline } from '@/lib/ingestion'
+import Parser from 'rss-parser'
+import { sanityFetch } from '@/sanity/fetch'
+import { sanityWriteClient } from '@/sanity/writeClient'
+import { activeSourcesQuery } from '@/sanity/lib/queries'
+import { slugify } from '@/lib/text-utils'
+import { deduplicateItems, type FeedItem } from '@/lib/ingest-utils'
 
-/**
- * RSS Ingestion API endpoint
- *
- * Called by Vercel Cron (every 30 min) or manually.
- * Pipeline: fetch sources → parse feeds → normalize → dedup → assemble digest
- *
- * Auth: Bearer {CRON_SECRET}
- */
+interface SanitySource {
+  _id: string
+  name: string
+  slug: string
+  url: string
+  category?: { _id: string }
+}
+
+const parser = new Parser({
+  timeout: 10_000,
+  headers: { 'User-Agent': 'OneClickIT-Blog-Ingester/1.0' },
+})
+
 function checkAuth(req: NextRequest) {
   const authHeader = req.headers.get('authorization')
   const cronSecret = process.env.CRON_SECRET
   return cronSecret && authHeader === `Bearer ${cronSecret}`
+}
+
+async function fetchFeedItems(source: SanitySource): Promise<FeedItem[]> {
+  try {
+    const feed = await parser.parseURL(source.url)
+    return (feed.items ?? []).slice(0, 10).map((item) => ({
+      headline: item.title ?? 'Untitled',
+      sourceUrl: item.link ?? '',
+      summary: item.contentSnippet?.slice(0, 300) ?? item.content?.slice(0, 300) ?? '',
+      sourceRef: source._id,
+    }))
+  } catch (err) {
+    console.error(`Failed to fetch feed from ${source.name} (${source.url}):`, err)
+    return []
+  }
 }
 
 export async function GET(req: NextRequest) {
@@ -28,25 +53,80 @@ async function handleIngest(req: NextRequest) {
     return new NextResponse('Unauthorized', { status: 401 })
   }
 
-  try {
-    const result = await runIngestionPipeline()
-
-    const status = result.errors.length > 0 && result.itemsNew === 0 ? 207 : 200
-
+  if (!sanityWriteClient) {
     return NextResponse.json(
-      {
-        success: true,
-        timestamp: new Date().toISOString(),
-        ...result,
-      },
-      { status },
+      { success: false, message: 'Sanity write client not configured. Set SANITY_API_WRITE_TOKEN.' },
+      { status: 503 },
     )
+  }
+
+  try {
+    // 1. Fetch active RSS sources from Sanity
+    const sources = await sanityFetch<SanitySource[]>({
+      query: activeSourcesQuery,
+      tags: ['source'],
+    })
+
+    if (!sources || sources.length === 0) {
+      return NextResponse.json({
+        success: true,
+        message: 'No active RSS sources found.',
+        timestamp: new Date().toISOString(),
+      })
+    }
+
+    // 2. Fetch RSS feeds in parallel
+    const feedResults = await Promise.all(sources.map(fetchFeedItems))
+    const allItems = feedResults.flat()
+
+    // 3. Deduplicate by URL/headline
+    const uniqueItems = deduplicateItems(allItems)
+
+    if (uniqueItems.length === 0) {
+      return NextResponse.json({
+        success: true,
+        message: 'No new items found from feeds.',
+        sourcesPolled: sources.length,
+        timestamp: new Date().toISOString(),
+      })
+    }
+
+    // 4. Create or update a draft news_digest in Sanity (deterministic ID prevents duplicates)
+    const today = new Date().toISOString().split('T')[0]
+    const title = `Tech Digest — ${today}`
+    const slug = slugify(title)
+    const deterministicId = `drafts.digest-${today}`
+
+    const digestItems = uniqueItems.map((item) => ({
+      _type: 'digestItem' as const,
+      _key: crypto.randomUUID().replace(/-/g, '').slice(0, 12),
+      headline: item.headline,
+      sourceUrl: item.sourceUrl,
+      summary: item.summary,
+      source: { _type: 'reference' as const, _ref: item.sourceRef },
+    }))
+
+    const doc = await sanityWriteClient.createOrReplace({
+      _id: deterministicId,
+      _type: 'news_digest',
+      title,
+      slug: { _type: 'slug', current: slug },
+      publishedAt: new Date().toISOString(),
+      status: 'draft',
+      items: digestItems,
+      summary: `Auto-generated digest with ${uniqueItems.length} items from ${sources.length} sources.`,
+    })
+
+    return NextResponse.json({
+      success: true,
+      message: `Created draft digest "${title}" with ${uniqueItems.length} items.`,
+      documentId: doc._id,
+      sourcesPolled: sources.length,
+      itemsIngested: uniqueItems.length,
+      timestamp: new Date().toISOString(),
+    })
   } catch (err) {
     console.error('Ingestion error:', err)
-    const message = err instanceof Error ? err.message : 'Unknown error'
-    return NextResponse.json(
-      { success: false, error: message, timestamp: new Date().toISOString() },
-      { status: 500 },
-    )
+    return new NextResponse('Internal error', { status: 500 })
   }
 }

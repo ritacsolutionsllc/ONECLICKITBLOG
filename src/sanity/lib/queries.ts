@@ -83,7 +83,7 @@ export const guideBySlugQuery = groq`*[_type == "buyer_guide" && slug.current ==
 }`
 
 // ── Digest by slug ────────────────────────────────────────
-export const digestBySlugQuery = groq`*[_type == "news_digest" && slug.current == $slug][0] {
+export const digestBySlugQuery = groq`*[_type == "news_digest" && slug.current == $slug && status == "published"][0] {
   _id, title, "slug": slug.current, summary, publishedAt, status,
   items[] {
     headline, sourceUrl, summary, aiTake,
@@ -134,10 +134,10 @@ export const siteSettingsQuery = groq`*[_type == "siteSettings"][0] {
   socialLinks
 }`
 
-// ── Digest archive ────────────────────────────────────────
-export const allDigestsQuery = groq`*[_type == "news_digest" && status == "published"] | order(publishedAt desc)[0...50] {
-  _id, title, "slug": slug.current, summary, publishedAt,
-  "itemCount": count(items)
+// ── Sources (for RSS ingestion) ──────────────────────────
+export const activeSourcesQuery = groq`*[_type == "source" && active == true && type == "rss"] {
+  _id, name, "slug": slug.current, url,
+  category->{ _id }
 }`
 
 // ── Sitemap helpers ───────────────────────────────────────
@@ -149,7 +149,7 @@ export const allGuideSlugsQuery = groq`*[_type == "buyer_guide" && defined(slug.
   "slug": slug.current, _updatedAt
 }`
 
-export const allDigestSlugsQuery = groq`*[_type == "news_digest" && defined(slug.current)] {
+export const allDigestSlugsQuery = groq`*[_type == "news_digest" && defined(slug.current) && status == "published"] {
   "slug": slug.current, _updatedAt
 }`
 
@@ -157,11 +157,18 @@ export const allCategorySlugsQuery = groq`*[_type == "category" && defined(slug.
   "slug": slug.current, _updatedAt
 }`
 
-// ── All Posts (for /news page) ────────────────────────────
-export const allPostsQuery = groq`*[_type in ["original_post", "buyer_guide"]] | order(publishedAt desc)[0...100] {
-  _id, _type, title, "slug": slug.current, excerpt, publishedAt, featured,
-  "postType": postType,
+// ── Search ───────────────────────────────────────────────
+export const searchQuery = groq`*[_type in ["original_post", "buyer_guide"] && (title match $term || excerpt match $term)] | order(publishedAt desc)[0...20] {
+  _id, _type, title, "slug": slug.current, excerpt, publishedAt,
   "mainImage": mainImage { ${imageFields} },
-  ${categoryRef},
-  ${authorRef}
+  ${categoryRef}
 }`
+
+// ── All posts (paginated) ────────────────────────────────
+export const allPostsPageQuery = groq`*[_type in ["original_post", "buyer_guide"]] | order(publishedAt desc)[$start...$end] {
+  _id, _type, title, "slug": slug.current, excerpt, publishedAt,
+  "mainImage": mainImage { ${imageFields} },
+  ${categoryRef}
+}`
+
+export const allPostsCountQuery = groq`count(*[_type in ["original_post", "buyer_guide"]])`
